@@ -157,6 +157,12 @@ def init_db():
                 )
             """)
             
+            # Флаг достоверности очереди: 1 = сайт отдал список, 0 = список недоступен
+            try:
+                cursor.execute("ALTER TABLE border_stats ADD COLUMN queue_ok INTEGER DEFAULT 1")
+            except sqlite3.OperationalError:
+                pass
+            
             cursor.execute("""
                 CREATE INDEX IF NOT EXISTS idx_zone_timestamp 
                 ON border_stats(zone_key, timestamp)
@@ -173,7 +179,7 @@ def init_db():
             
             conn.commit()
             conn.close()
-        sys.stdout.write("✅ База данных инициализирована (включая таблицу истории и настроек мониторинга)\n")
+        sys.stdout.write("✅ База данных инициализирована (история, настройки, флаг queue_ok)\n")
         sys.stdout.flush()
     except Exception as e:
         sys.stdout.write(f"⚠️ Ошибка инициализации БД: {e}\n")
@@ -228,16 +234,16 @@ def load_monitor_prefs(chat_id: int):
 # ==========================================
 # ФУНКЦИИ ДЛЯ РАБОТЫ С ИСТОРИЕЙ СТАТИСТИКИ
 # ==========================================
-def save_stats_to_db(zone_key: str, stats_hour: int, stats_day: int, total_cars: int):
+def save_stats_to_db(zone_key: str, stats_hour: int, stats_day: int, total_cars: int, queue_ok: int = 1):
     try:
         with db_lock:
             conn = sqlite3.connect("bot_users.db")
             cursor = conn.cursor()
             
             cursor.execute("""
-                INSERT INTO border_stats (timestamp, zone_key, stats_hour, stats_day, total_cars)
-                VALUES (?, ?, ?, ?, ?)
-            """, (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), zone_key, stats_hour, stats_day, total_cars))
+                INSERT INTO border_stats (timestamp, zone_key, stats_hour, stats_day, total_cars, queue_ok)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), zone_key, stats_hour, stats_day, total_cars, queue_ok))
             
             cutoff_time = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S")
             cursor.execute("""
@@ -250,6 +256,29 @@ def save_stats_to_db(zone_key: str, stats_hour: int, stats_day: int, total_cars:
     except Exception as e:
         sys.stdout.write(f"⚠️ Ошибка сохранения статистики: {e}\n")
         sys.stdout.flush()
+
+
+def get_last_known_queue(zone_key: str):
+    """Последняя достоверная очередь: (количество, строка времени) или (None, None)"""
+    try:
+        with db_lock:
+            conn = sqlite3.connect("bot_users.db")
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT timestamp, total_cars FROM border_stats
+                WHERE zone_key = ? AND queue_ok = 1 AND total_cars > 0
+                ORDER BY timestamp DESC LIMIT 1
+            """, (zone_key,))
+            row = cursor.fetchone()
+            conn.close()
+        if row:
+            t = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S") + timedelta(hours=3)
+            return row[1], t.strftime("%d.%m.%Y %H:%M")
+        return None, None
+    except Exception as e:
+        sys.stdout.write(f"⚠️ Ошибка чтения последней очереди: {e}\n")
+        sys.stdout.flush()
+        return None, None
 
 
 def get_average_stats(zone_key: str, hours: int = 24):
@@ -357,7 +386,6 @@ QUERY_TOKEN = config.get("query_token", "test")
 # Полный токен официального сайта (запасной вариант, если test не отдаёт очередь)
 FULL_TOKEN = "bts47d5f-6420-4f74-8f78-42e8e4370cc4"
 # Параметры подписи запросов к API сайта (берутся из JS mon.declarant.by).
-# При смене сайтом можно поменять в переменных окружения Render, без правки кода.
 API_SECRET = os.getenv("API_SECRET", "UKRB_349,351,352,354")
 API_KEY = os.getenv("API_KEY", "3224b44dfe045c3db9f69fe4d582dba41f7266f6fdabe764ad13a39befd89cf")
 API_POW_PREFIX = "0" * int(os.getenv("API_POW_ZEROS", "3"))
@@ -455,7 +483,6 @@ def get_border_headers():
     """Генерирует заголовки так же, как официальный сайт mon.declarant.by"""
     current_minute = str(int(time.time() // 60))
     api_token = hashlib.md5((current_minute + API_SECRET).encode()).hexdigest()
-    # X-Api-Word добавляется отдельно для каждого запроса (см. make_api_word и _http_get_json)
     return {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept": "application/json, text/plain, */*",
@@ -468,23 +495,23 @@ def get_border_headers():
 
 
 def make_api_word(path_with_query: str) -> str:
-    """Генерирует заголовок X-Api-Word (proof-of-work), как это делает JS официального сайта.
-    Нужно подобрать счётчик s так, чтобы sha256("{API_SECRET}{минута}{путь}{случайные8hex}{s}")
-    начинался с API_POW_ZEROS нулей (сейчас 3). Итоговое слово: {случайные8hex}{время_мс}{s}."""
+    """Генерирует заголовок X-Api-Word (proof-of-work) по старой схеме сайта.
+    Сайт заменил его на Turnstile, но заголовок оставляем — он не мешает."""
     now_ms = int(time.time() * 1000)
     minute = now_ms // 1000 // 60
-    rnd = os.urandom(4).hex()  # 8 hex-символов
+    rnd = os.urandom(4).hex()
     prefix = f"{API_SECRET}{minute}{path_with_query}{rnd}"
     s = 0
-    while True:
+    while s < 200000:
         digest = hashlib.sha256(f"{prefix}{s}".encode()).hexdigest()
         if digest.startswith(API_POW_PREFIX):
             return f"{rnd}{now_ms}{s}"
         s += 1
+    return f"{rnd}{now_ms}{s}"
 
 
 def _request_path(url: str, params) -> str:
-    """Путь запроса вместе с query-строкой, например /info/monitoring-new?token=test&checkpointId=..."""
+    """Путь запроса вместе с query-строкой"""
     prepared = requests.Request("GET", url, params=params).prepare()
     parsed = urlparse(prepared.url)
     return parsed.path + (("?" + parsed.query) if parsed.query else "")
@@ -497,12 +524,12 @@ SITE_URL = "https://mon.declarant.by/"
 
 _notify_last = {}
 _notify_lock = threading.Lock()
-_empty_streak = 0                   # подряд идущих опросов с пустой очередью при идущем потоке
-EMPTY_STREAK_ALERT = 6              # после скольких таких опросов предупредить администратора
+_empty_streak = 0
+EMPTY_STREAK_ALERT = 6
 
 
 def notify_admin(kind: str, text: str, cooldown_sec: int = 6 * 3600):
-    """Отправляет служебное сообщение администратору. Один и тот же тип не чаще, чем раз в cooldown_sec."""
+    """Служебное сообщение администратору. Один тип не чаще, чем раз в cooldown_sec."""
     try:
         now = time.time()
         with _notify_lock:
@@ -514,20 +541,19 @@ def notify_admin(kind: str, text: str, cooldown_sec: int = 6 * 3600):
     except Exception as e:
         sys.stdout.write(f"⚠️ [NOTIFY] Не удалось отправить сообщение админу: {e}\n")
         sys.stdout.flush()
+
 _params_lock = threading.Lock()
 _params_last_try = 0.0
 _params_next_delay = 0
-PARAMS_RETRY_CHANGED_SEC = 15 * 60   # после неудачи/смены: можно пробовать снова через 15 мин
-PARAMS_RETRY_SAME_SEC = 60 * 60      # параметры не изменились: следующая проверка через час
+PARAMS_RETRY_CHANGED_SEC = 15 * 60
+PARAMS_RETRY_SAME_SEC = 60 * 60
 
 
 def extract_api_params(js_text: str) -> dict:
-    """Достаёт из JS сайта секрет, сложность (число нулей) и X-Api-Key.
-    Пробелы в регулярках необязательны, чтобы работало и на минифицированном коде."""
+    """Достаёт из JS сайта секрет, сложность (число нулей) и X-Api-Key."""
     found = {}
     m = re.search(r'Date\.now\(\)\s*/\s*1e3\s*/\s*60\)\.toString\(\)\s*\+\s*"([^"]+)"', js_text)
     if not m:
-        # запасной вариант: секрет из шаблонной строки `SECRET${i}${n}${o}${s}`
         m = re.search(r'`([^`$]+)\$\{\w+\}\$\{\w+\}\$\{\w+\}\$\{\w+\}`', js_text)
     if m:
         found["secret"] = m.group(1)
@@ -541,8 +567,7 @@ def extract_api_params(js_text: str) -> dict:
 
 
 def refresh_api_params(force: bool = False) -> bool:
-    """Скачивает JS сайта и обновляет API_SECRET / API_KEY / API_POW_PREFIX.
-    Возвращает True, если значения изменились. Не чаще, чем раз в 15-60 минут."""
+    """Скачивает JS сайта и обновляет API_SECRET / API_KEY / API_POW_PREFIX."""
     global API_SECRET, API_KEY, API_POW_PREFIX, _params_last_try, _params_next_delay
     with _params_lock:
         now = time.time()
@@ -571,14 +596,15 @@ def refresh_api_params(force: bool = False) -> bool:
                 if params.get("secret") and params.get("zeros"):
                     break
             if not (params.get("secret") and params.get("zeros")):
-                sys.stdout.write(f"⚠️ [PARAMS] Не нашёл параметры подписи в JS сайта (скриптов: {len(seen)})\n")
+                sys.stdout.write(f"ℹ️ [PARAMS] Параметров подписи в JS нет (скриптов: {len(seen)}) — сайт использует Turnstile\n")
                 sys.stdout.flush()
                 notify_admin(
                     "params_missing",
-                    "⚠️ <b>Бот не нашёл параметры подписи в JS сайта</b>\n"
-                    f"Просмотрено скриптов: {len(seen)}\n"
-                    "Сайт, вероятно, изменил структуру кода. Очередь может не работать.\n"
-                    "Пришлите новый main.*.js (ищите intercept и createApiWord), поправим вручную.",
+                    "ℹ️ <b>Сайт использует проверку браузера (Turnstile)</b>\n"
+                    "Параметров старой подписи в JS нет — это ожидаемо.\n"
+                    "Бот работает в режиме доступных данных: за час, за сутки, средняя пропускная способность.\n"
+                    "Сообщение приходит не чаще раза в неделю.",
+                    cooldown_sec=7 * 24 * 3600,
                 )
                 return False
             new_secret = params["secret"]
@@ -587,11 +613,10 @@ def refresh_api_params(force: bool = False) -> bool:
             changed = (new_secret != API_SECRET or new_zeros != API_POW_PREFIX or new_key != API_KEY)
             if changed:
                 API_SECRET, API_POW_PREFIX, API_KEY = new_secret, new_zeros, new_key
-                sys.stdout.write(f"🔄 [PARAMS] Параметры подписи обновлены из JS сайта: секрет={API_SECRET}, нулей={len(API_POW_PREFIX)}\n")
+                sys.stdout.write(f"🔄 [PARAMS] Параметры подписи обновлены из JS сайта\n")
                 notify_admin(
                     "params_changed",
                     "🔄 <b>Сайт сменил параметры подписи, бот подхватил их сам</b>\n"
-                    f"Секрет: <code>{html.escape(API_SECRET)}</code>\n"
                     f"Нулей в хэше: {len(API_POW_PREFIX)}\n"
                     "Очередь должна работать. Ничего делать не нужно.",
                     cooldown_sec=0,
@@ -604,19 +629,11 @@ def refresh_api_params(force: bool = False) -> bool:
         except Exception as e:
             sys.stdout.write(f"⚠️ [PARAMS] Ошибка обновления параметров: {e}\n")
             sys.stdout.flush()
-            notify_admin(
-                "params_error",
-                f"⚠️ <b>Не удалось скачать JS сайта для проверки параметров</b>\n<code>{html.escape(str(e)[:300])}</code>\n"
-                "Возможно, сайт временно недоступен с сервера. Бот попробует снова позже.",
-            )
             return False
 
 
 def _http_get_json(url, params, headers):
-    """GET-запрос с возвратом (response, json).
-    Сначала пробуем полное подражание браузеру Chrome (curl_cffi),
-    затем обычный requests."""
-    # Для каждого запроса генерируем свой X-Api-Word (он привязан к пути и к текущей минуте)
+    """GET-запрос с возвратом (response, json)."""
     headers = dict(headers)
     try:
         headers["X-Api-Word"] = make_api_word(_request_path(url, params))
@@ -683,7 +700,6 @@ def fetch_data(zone_key: str = "brest"):
             if queue_alt and (queue_alt.get("carLiveQueue") or []):
                 resp_queue, queue = resp_alt, queue_alt
             else:
-                # Поток машин идёт, а очередь пустая: возможно, сайт сменил секрет подписи
                 if isinstance(stats, dict) and (stats.get("carLastHour", 0) or 0) > 0 and refresh_api_params():
                     headers = get_border_headers()
                     resp_retry, queue_retry = _http_get_json(
@@ -693,19 +709,10 @@ def fetch_data(zone_key: str = "brest"):
                     )
                     if queue_retry and (queue_retry.get("carLiveQueue") or []):
                         resp_queue, queue = resp_retry, queue_retry
-                # ДИАГНОСТИКА: пишем в лог, что именно вернул сервер
-                body_preview = (resp_queue.text or "")[:300].replace("\n", " ")
-                keys_preview = list(queue.keys())[:12] if isinstance(queue, dict) else "-"
-                sys.stdout.write(
-                    f"⚠️ [API] monitoring-new без очереди: status={resp_queue.status_code}, "
-                    f"keys={keys_preview}, body={body_preview}\n"
-                )
-                sys.stdout.flush()
 
         if not queue:
             return {"error": "API очереди вернул пустой ответ"}
 
-        # Если ключа carLiveQueue вообще нет — сайт изменил формат
         if "carLiveQueue" not in queue:
             keys = list(queue.keys())[:15]
             sys.stdout.write(f"⚠️ [API] В ответе нет carLiveQueue. Ключи ответа: {keys}\n")
@@ -713,27 +720,29 @@ def fetch_data(zone_key: str = "brest"):
             return {"error": f"API изменил формат ответа (ключи: {keys})"}
 
         cars = queue.get("carLiveQueue") or []
+        stats_hour = stats.get("carLastHour", 0) or 0
+        stats_day = stats.get("carLastDay", 0) or 0
 
-        # Счётчик подряд идущих «пустых» опросов при идущем потоке
+        # Список доступен, если машины есть ИЛИ поток нулевой (ночью очередь реально пустая)
+        queue_available = bool(cars) or stats_hour == 0
+
         global _empty_streak
         if cars:
             _empty_streak = 0
-
-        # Диагностика: очередь пустая, но поток машин идёт
-        if not cars:
-            dbg_hour = stats.get("carLastHour", 0) or 0
-            if dbg_hour > 0:
-                _empty_streak += 1
-                if _empty_streak >= EMPTY_STREAK_ALERT:
-                    notify_admin(
-                        "queue_empty",
-                        f"⚠️ <b>Очередь пустая уже {_empty_streak} опросов подряд, хотя за час прошло {dbg_hour} маш.</b>\n"
-                        "Либо очередь действительно пустая (ночью так бывает), либо сайт поменял что-то помимо секрета "
-                        "(алгоритм подписи или формат). Если на сайте очередь есть, а в боте нет, пришлите свежий cURL и логи.",
-                        cooldown_sec=12 * 3600,
-                    )
-                sys.stdout.write(f"⚠️ [API] Очередь пустая, но за час прошло {dbg_hour} маш. (возможно, сервер скрывает очередь от этого IP)\n")
-                sys.stdout.flush()
+        elif not queue_available:
+            _empty_streak += 1
+            if _empty_streak >= EMPTY_STREAK_ALERT:
+                notify_admin(
+                    "queue_empty",
+                    "ℹ️ <b>Список очереди недоступен — бот продолжает работу</b>\n"
+                    f"Сайт не отдаёт список машин (за час прошло {stats_hour} маш.).\n"
+                    "В отчётах показываются доступные данные: за час, за сутки, "
+                    "средняя пропускная способность и последняя известная очередь.\n"
+                    "Мониторинг не остановлен. Сообщение — не чаще раза в сутки.",
+                    cooldown_sec=24 * 3600,
+                )
+            sys.stdout.write(f"ℹ️ [API] Список очереди недоступен (за час {stats_hour} маш.) — отдаю доступные данные\n")
+            sys.stdout.flush()
 
         sorted_cars = []
         if cars:
@@ -763,18 +772,24 @@ def fetch_data(zone_key: str = "brest"):
             wait_minutes = 0
 
         total = len(sorted_cars)
-        stats_hour = stats.get("carLastHour", 0) or 0
-        stats_day = stats.get("carLastDay", 0) or 0
 
-        return {
+        result = {
             "total": total,
             "stats_hour": stats_hour,
             "stats_day": stats_day,
             "reg_date": registration_date,
             "changed": changed_date,
             "wait": wait_minutes,
-            "sorted_cars": sorted_cars
+            "sorted_cars": sorted_cars,
+            "queue_available": queue_available,
         }
+
+        if not queue_available:
+            last_total, last_time = get_last_known_queue(zone_key)
+            result["last_known_total"] = last_total
+            result["last_known_time"] = last_time
+
+        return result
     except Exception as e:
         return {"error": str(e)}
 
@@ -809,7 +824,7 @@ def calculate_estimate(total: int, avg_hour: float, avg_day: float):
 
 def get_status_text(car):
     raw_status = car.get("status") or car.get("state") or car.get("statusName")
-    status_map = {2: "Прибыл в ЗО", 3: "Вызван в ПП"}
+    status_map = {2: "Прибыл в ЗО", 3: "Вызван в ПП", 9: "Аннулирован", 12: "Прибыл рейсовый автобус"}
     
     if isinstance(raw_status, int) and raw_status in status_map:
         return status_map[raw_status]
@@ -850,14 +865,49 @@ def get_car_status_line(cars, target_query, stats_hour):
 
 def build_report(d, zone_key: str = "brest", car_filter=None, interval: int = None, avg_period: int = 24, history_count: int = 0, urgent_mode: bool = False):
     zone_name = get_zone_name(zone_key)
-    car_line = get_car_status_line(d.get("sorted_cars", []), car_filter, d.get("stats_hour", 0))
-    filter_block = f"{car_line}━━━━━━━━━━━━━━━\n" if car_line else ""
-    
+    queue_ok = d.get("queue_available", True)
+
     if urgent_mode:
         interval_text = " 🚨 Машина вызвана в ПП — опрос каждые 30 сек"
     else:
         interval_text = f" Периодом {interval} мин." if interval else ""
-    
+
+    # ---------- Режим «список очереди недоступен» ----------
+    if not queue_ok:
+        lines = []
+        lines.append(f"📊 <b>Мониторинг границы {zone_name}</b>")
+        lines.append("━━━━━━━━━━━━━━━")
+        lines.append("⚠️ <i>Сайт не отдаёт список машин. Показываю доступные данные.</i>")
+        if car_filter:
+            lines.append(f"🎯 <b>{html.escape(car_filter)}</b>: нет данных (список недоступен)")
+        lines.append("🚗 Машин в очереди: <b>нет данных</b>")
+
+        last_total = d.get("last_known_total")
+        last_time = d.get("last_known_time")
+        if last_total:
+            lines.append(f"📌 Последняя известная очередь: <b>{last_total}</b> маш. ({html.escape(str(last_time))})")
+
+        lines.append(f"📉 За час: <b>{html.escape(str(d['stats_hour']))}</b> маш.")
+        lines.append(f"📅 За сутки: <b>{html.escape(str(d['stats_day']))}</b> маш.")
+
+        avg_hour = d.get("avg_hour") or 0
+        if avg_hour > 0:
+            lines.append(
+                f"📊 Средняя пропускная способность: <b>{avg_hour:.1f}</b> маш/час "
+                f"(за {avg_period} ч, записей: {history_count})"
+            )
+        elif history_count > 0:
+            lines.append(f"📊 На основе {history_count} записей за {avg_period} ч")
+
+        lines.append("⏳ Оценка ожидания: недоступна без списка очереди")
+        lines.append("━━━━━━━━━━━━━━━")
+        lines.append(f"💡 <i>Мониторинг продолжается.{interval_text}</i>")
+        return "\n".join(lines)
+
+    # ---------- Обычный режим ----------
+    car_line = get_car_status_line(d.get("sorted_cars", []), car_filter, d.get("stats_hour", 0))
+    filter_block = f"{car_line}━━━━━━━━━━━━━━━\n" if car_line else ""
+
     if history_count > 0:
         avg_line = f"📊 На основе {history_count} записей за {avg_period} ч\n"
     else:
@@ -884,13 +934,13 @@ def build_report(d, zone_key: str = "brest", car_filter=None, interval: int = No
 # ПОСТРОЕНИЕ ГРАФИКА ДИНАМИКИ ОЧЕРЕДИ
 # ==========================================
 def build_queue_chart(hours: int):
-    """Строит график динамики очереди по данным из базы"""
+    """График динамики очереди. Недостоверные точки (queue_ok=0) в линию очереди не попадают."""
     with db_lock:
         conn = sqlite3.connect("bot_users.db")
         cursor = conn.cursor()
         cutoff = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
         cursor.execute("""
-            SELECT timestamp, zone_key, total_cars, stats_hour
+            SELECT timestamp, zone_key, total_cars, stats_hour, queue_ok
             FROM border_stats
             WHERE timestamp > ?
             ORDER BY timestamp
@@ -902,21 +952,23 @@ def build_queue_chart(hours: int):
         return None
 
     data = {}
-    for ts, zone, total, per_hour in rows:
-        t = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") + timedelta(hours=3)  # Минское время
-        data.setdefault(zone, {"t": [], "total": [], "per_hour": []})
-        data[zone]["t"].append(t)
-        data[zone]["total"].append(total)
+    for ts, zone, total, per_hour, q_ok in rows:
+        t = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") + timedelta(hours=3)
+        data.setdefault(zone, {"t": [], "total": [], "t_hour": [], "per_hour": []})
+        if q_ok:
+            data[zone]["t"].append(t)
+            data[zone]["total"].append(total)
+        data[zone]["t_hour"].append(t)
         data[zone]["per_hour"].append(per_hour)
 
-    # Прореживание: не более 400 точек на зону (защита от перерасхода памяти)
+    # Прореживание: не более 400 точек на серию
     for zone in data:
-        n = len(data[zone]["t"])
-        if n > 400:
-            step = n // 400 + 1
-            data[zone]["t"] = data[zone]["t"][::step]
-            data[zone]["total"] = data[zone]["total"][::step]
-            data[zone]["per_hour"] = data[zone]["per_hour"][::step]
+        for tk, vk in (("t", "total"), ("t_hour", "per_hour")):
+            n = len(data[zone][tk])
+            if n > 400:
+                step = n // 400 + 1
+                data[zone][tk] = data[zone][tk][::step]
+                data[zone][vk] = data[zone][vk][::step]
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
     colors = {"brest": "#1f77b4", "berestovitsa": "#ff7f0e", "bruzgi": "#2ca02c"}
@@ -924,10 +976,11 @@ def build_queue_chart(hours: int):
     for zone, series in data.items():
         name = ZONES.get(zone, {}).get("name", zone)
         color = colors.get(zone, "#777777")
-        ax1.plot(series["t"], series["total"], label=name, color=color, linewidth=2)
-        ax2.plot(series["t"], series["per_hour"], label=name, color=color, linewidth=1.5)
+        if series["t"]:
+            ax1.plot(series["t"], series["total"], label=name, color=color, linewidth=2)
+        ax2.plot(series["t_hour"], series["per_hour"], label=name, color=color, linewidth=1.5)
 
-    ax1.set_title("Динамика очереди (машин в очереди)", fontsize=13, fontweight="bold")
+    ax1.set_title("Динамика очереди (только достоверные точки)", fontsize=13, fontweight="bold")
     ax1.set_ylabel("Машин в очереди")
     ax1.grid(True, alpha=0.3)
     ax1.legend(loc="upper left")
@@ -952,7 +1005,7 @@ def build_queue_chart(hours: int):
 # ДАННЫЕ ПОЛЬСКОЙ СТОРОНЫ (granica.gov.pl)
 # ==========================================
 def format_pl_date(date_str: str) -> str:
-    """Приводит дату к формату дд.мм.гггг (например 05.11.2026)"""
+    """Приводит дату к формату дд.мм.гггг"""
     if not date_str:
         return ""
     m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", date_str)
@@ -967,7 +1020,7 @@ def format_pl_date(date_str: str) -> str:
 
 
 def latest_update_time(updated: dict) -> str:
-    """Возвращает самое позднее время обновления среди всех пунктов"""
+    """Самое позднее время обновления среди всех пунктов"""
     best = ""
     best_val = -1
     for v in (updated or {}).values():
@@ -981,7 +1034,7 @@ def latest_update_time(updated: dict) -> str:
 
 
 def fetch_poland_waiting_times():
-    """Получает время ожидания на польских пунктах пропуска (выезд из РП)"""
+    """Время ожидания на польских пунктах пропуска (выезд из РП)"""
     if not BS4_AVAILABLE:
         return {"error": "beautifulsoup4 не установлен на сервере"}
     
@@ -994,7 +1047,6 @@ def fetch_poland_waiting_times():
             "Accept": "text/html,application/xhtml+xml",
         }
         
-        # Сайт сменил адрес: сначала пробуем новую страницу, старую как запасную
         urls = [
             "https://granica.gov.pl/index.php/pl/czasy-oczekiwania/bia%C5%82oru%C5%9B",
             "https://granica.gov.pl/index_wait.php?v=ru",
@@ -1020,13 +1072,11 @@ def fetch_poland_waiting_times():
         if target_table is None:
             return {"error": "не найдена таблица с пунктами пропуска"}
         
-        # Дата данных
         table_text = target_table.get_text(" ", strip=True)
         m = re.search(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\.\d{1,2}\.\d{4}", table_text)
         date_str = m.group(0) if m else ""
         
         def row_cells(row):
-            # Берём И td, И th (сайт часть ячеек оформляет как th)
             cells = row.find_all(["td", "th"])
             vals = [c.get_text(" ", strip=True) for c in cells]
             if len(vals) > 6:
@@ -1043,7 +1093,6 @@ def fetch_poland_waiting_times():
             if "примерное время" in low or "szacunkowy czas" in low:
                 data_rows.append(r)
         
-        # Порядок строк: грузовики, автобусы, легковые
         if len(data_rows) < 3:
             return {"error": "не удалось разобрать строки таблицы"}
         
@@ -1084,13 +1133,18 @@ def stats_collector_loop():
                 try:
                     data = fetch_data(zone_key)
                     if "error" not in data:
+                        q_ok = 1 if data.get("queue_available", True) else 0
                         save_stats_to_db(
                             zone_key,
                             data.get("stats_hour", 0),
                             data.get("stats_day", 0),
-                            data.get("total", 0)
+                            data.get("total", 0),
+                            q_ok
                         )
-                        sys.stdout.write(f"✅ [STATS] Сохранена статистика для {zone_key}: {data.get('total', 0)} машин\n")
+                        if q_ok:
+                            sys.stdout.write(f"✅ [STATS] {zone_key}: {data.get('total', 0)} машин\n")
+                        else:
+                            sys.stdout.write(f"ℹ️ [STATS] {zone_key}: список недоступен, сохранена только статистика\n")
                         sys.stdout.flush()
                     else:
                         sys.stdout.write(f"⚠️ [STATS] Ошибка получения данных для {zone_key}: {data['error']}\n")
@@ -1121,7 +1175,7 @@ def monitoring_loop(chat_id: int, stop_event: threading.Event, interval: int, zo
     consecutive_errors = 0
     max_consecutive_errors = 3
     
-    urgent_mode = False  # Флаг ускоренного режима
+    urgent_mode = False
     
     while not stop_event.is_set():
         try:
@@ -1163,6 +1217,8 @@ def monitoring_loop(chat_id: int, stop_event: threading.Event, interval: int, zo
             
             avg_hour, avg_day, history_count = get_average_stats(zone_key, hours=avg_period)
             
+            data["avg_hour"] = avg_hour
+            data["avg_day"] = avg_day
             estimate = calculate_estimate(data["total"], avg_hour, avg_day)
             data["estimate"] = estimate
             
@@ -1171,7 +1227,6 @@ def monitoring_loop(chat_id: int, stop_event: threading.Event, interval: int, zo
                 session = sessions.get(chat_id, {})
                 session["last_cars"] = cars
 
-            # Проверяем статус фильтрованной машины для умной сирены
             is_called = False
             if current_filter and alarm_enabled and cars:
                 search_query = current_filter.replace(" ", "").lower()
@@ -1187,7 +1242,6 @@ def monitoring_loop(chat_id: int, stop_event: threading.Event, interval: int, zo
                             is_called = True
                         break
             
-            # Логика переключения режимов
             if is_called and not urgent_mode:
                 urgent_mode = True
                 try:
@@ -1226,7 +1280,6 @@ def monitoring_loop(chat_id: int, stop_event: threading.Event, interval: int, zo
                 sys.stdout.write(f"⚠️ [BOT] Ошибка отправки: {e}\n")
                 sys.stdout.flush()
 
-            # Ждем интервал (в секундах)
             sleep_time = 30 if urgent_mode else interval * 60
             for _ in range(int(sleep_time)):
                 if stop_event.is_set():
@@ -1258,7 +1311,6 @@ def start_monitoring(chat_id: int, interval: int, zone_key: str = "brest") -> bo
     start_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     
     with sessions_lock:
-        # Сначала останавливаем старый поток если есть
         session = sessions.get(chat_id)
         if session:
             old_thread = session.get("thread")
@@ -1295,7 +1347,6 @@ def start_monitoring(chat_id: int, interval: int, zone_key: str = "brest") -> bo
         }
         thread.start()
     
-    # Запоминаем в базе: мониторинг включён, продолжаем автоматически
     save_monitor_prefs(chat_id, zone_key=zone_key, interval_min=interval, auto_continue=1)
     return True
 
@@ -1330,7 +1381,7 @@ def stop_monitoring(chat_id: int) -> bool:
 
 
 def resume_monitoring_from_db():
-    """Возобновляет мониторинг пользователей, у которых он был включён до перезапуска бота"""
+    """Возобновляет мониторинг пользователей после перезапуска бота"""
     try:
         with db_lock:
             conn = sqlite3.connect("bot_users.db")
@@ -1446,7 +1497,6 @@ def handle_zone_selection(call):
             saved_alarm = old.get("alarm_enabled", False)
             saved_avg_period = old.get("avg_period", 24)
 
-        # Если в памяти интервала нет — берём из базы (после перезапуска)
         prefs = load_monitor_prefs(chat_id)
         auto_continue = bool(prefs and prefs[2])
         if saved_interval is None and prefs and prefs[1]:
@@ -1470,10 +1520,8 @@ def handle_zone_selection(call):
         zone_name = get_zone_name(zone_key)
         bot.answer_callback_query(call.id, f"✅ Зона выбрана: {zone_name}")
         
-        # Запоминаем новую зону в базе
         save_monitor_prefs(chat_id, zone_key=zone_key)
 
-        # Если мониторинг шёл (или шёл до перезапуска) — продолжаем САМИ с тем же интервалом
         should_auto = was_running or auto_continue
         if should_auto and saved_interval:
             if start_monitoring(chat_id, saved_interval, zone_key):
@@ -1718,7 +1766,7 @@ def handle_chart_period(call):
     period_text = f"{hours} ч" if hours < 24 else f"{hours // 24} сут."
     caption = (
         f"📈 <b>Динамика очереди за {period_text}</b>\n"
-        f"Сверху: машин в очереди\n"
+        f"Сверху: машин в очереди (только достоверные точки)\n"
         f"Снизу: пропускная способность (маш/час)\n"
         f"⏰ Время: минское (UTC+3)"
     )
@@ -2025,7 +2073,6 @@ def stop(message):
         alarm_on = sessions.get(chat_id, {}).get("alarm_enabled", False)
 
     if stop_monitoring(chat_id):
-        # Поль сам остановил — не возобновляем автоматически
         save_monitor_prefs(chat_id, auto_continue=0)
         bot.reply_to(message, "🛑 <b>Мониторинг остановлен.</b>", reply_markup=get_main_keyboard(alarm_on, chat_id), parse_mode="HTML")
     else:
