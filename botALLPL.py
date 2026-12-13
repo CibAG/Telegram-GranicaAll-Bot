@@ -647,8 +647,8 @@ COUNTS_TTL = 60
 
 def fetch_zone_counts(force: bool = False):
     """Таблица 'Электронная очередь в зонах ожидания' со страницы mon.declarant.by/#/zone.
-    Эндпоинт: /info/checkpoint?token=<полный токен>. Поля: countCar, countTruck, countBus,
-    countMotorcycle, countAll, countPriority."""
+    Эндпоинт: /info/checkpoint?token=<полный токен>.
+    countCar — легковые, countAll — колонка 'Всего ТС в ЗО', countPriority — приоритеты."""
     with _counts_lock:
         if not force and _counts_cache["by_id"] and time.time() - _counts_cache["ts"] < COUNTS_TTL:
             return _counts_cache["by_id"], _counts_cache["by_name"]
@@ -879,7 +879,7 @@ def get_car_status_line(cars, target_query, stats_hour):
     if not target_query:
         return ""
     if not cars:
-        return f"🎯 <b>{html.escape(target_query)}</b>: список машин недоступен\n"
+        return f"🎯 {html.escape(target_query)}: <b>список машин недоступен</b>\n"
     
     search_query = target_query.replace(" ", "").lower()
     for idx, car in enumerate(cars, start=1):
@@ -897,9 +897,9 @@ def get_car_status_line(cars, target_query, stats_hour):
                 h, m = divmod(car_mins, 60)
                 time_formatted = f"~{h}ч {m}мин" if h else f"~{m}мин"
                 eta_str = f" | Ожидание: <b>{time_formatted}</b>"
-            return f"🎯 <b>{html.escape(str(reg_num))}</b>: <b>{idx}-я</b> | <i>{html.escape(str(status))}</i>{eta_str}\n"
+            return f"🎯 {html.escape(str(reg_num))}: <b>{idx}-я</b> | <b>{html.escape(str(status))}</b>{eta_str}\n"
     
-    return f"🎯 <b>{html.escape(target_query)}</b>: не найдена в этой зоне\n"
+    return f"🎯 {html.escape(target_query)}: <b>не найдена в этой зоне</b>\n"
 
 
 def build_report(d, zone_key: str = "brest", car_filter=None, interval: int = None, avg_period: int = 24, history_count: int = 0, urgent_mode: bool = False):
@@ -910,26 +910,26 @@ def build_report(d, zone_key: str = "brest", car_filter=None, interval: int = No
     filter_block = f"{car_line}━━━━━━━━━━━━━━━\n" if car_line else ""
 
     if urgent_mode:
-        interval_text = " 🚨 Машина вызвана в ПП — опрос каждые 30 сек"
+        interval_text = " 🚨 Машина вызвана в ПП — опрос каждые <b>30 сек</b>"
     else:
-        interval_text = f" Периодом {interval} мин." if interval else ""
+        interval_text = f" Периодом <b>{interval} мин.</b>" if interval else ""
 
     if history_count > 0:
-        avg_line = f"📊 На основе {history_count} записей за {avg_period} ч\n"
+        avg_line = f"📊 На основе: <b>{history_count} записей за {avg_period} ч</b>\n"
     else:
-        avg_line = "📊 По текущим данным\n"
+        avg_line = "📊 Расчёт: <b>по текущим данным</b>\n"
 
     extra = ""
     if d.get("total_all") is not None:
-        extra += f"🚙 Всего ТС в ЗО: {html.escape(str(d['total_all']))}\n"
+        extra += f"🚙 Всего ТС в ЗО: <b>{html.escape(str(d['total_all']))}</b>\n"
     if d.get("priority") is not None:
-        extra += f"⭐ Приоритеты: {html.escape(str(d['priority']))}\n"
+        extra += f"⭐ Приоритеты: <b>{html.escape(str(d['priority']))}</b>\n"
 
     if list_ok:
-        first_line = f"🕒 Первая стоит: {html.escape(str(d['wait']))} мин.\n"
+        first_line = f"🕒 Первая стоит: <b>{html.escape(str(d['wait']))} мин.</b>\n"
         dates_block = (
-            f"📅 Дата 1-го авто: {html.escape(str(d['reg_date']))}\n"
-            f"🔄 Статус изменён: {html.escape(str(d['changed']))}\n"
+            f"📅 Дата 1-го авто: <b>{html.escape(str(d['reg_date']))}</b>\n"
+            f"🔄 Статус изменён: <b>{html.escape(str(d['changed']))}</b>\n"
         )
         warn = ""
     else:
@@ -946,8 +946,8 @@ def build_report(d, zone_key: str = "brest", car_filter=None, interval: int = No
         f"{first_line}"
         f"⏳ Оценка для вас: {format_estimate_html(d['estimate'])}\n"
         f"{avg_line}"
-        f"📉 За час: {html.escape(str(d['stats_hour']))} маш.\n"
-        f"📅 За сутки: {html.escape(str(d['stats_day']))} маш.\n"
+        f"📉 За час: <b>{html.escape(str(d['stats_hour']))} маш.</b>\n"
+        f"📅 За сутки: <b>{html.escape(str(d['stats_day']))} маш.</b>\n"
         f"{dates_block}"
         "━━━━━━━━━━━━━━━\n"
         f"{warn}"
@@ -1486,8 +1486,9 @@ def start(message):
     if is_monitoring(chat_id):
         bot.reply_to(
             message,
-            f"⚠️ Мониторинг уже запущен для зоны: {get_zone_name(current_zone)}!",
+            f"⚠️ Мониторинг уже запущен для зоны: <b>{get_zone_name(current_zone)}</b>!",
             reply_markup=get_main_keyboard(alarm_on, chat_id),
+            parse_mode="HTML",
         )
         return
 
@@ -1522,7 +1523,7 @@ def select_zone(message):
     zone_name = get_zone_name(current_zone)
     bot.send_message(
         chat_id,
-        f"🌍 <b>Текущая зона: {zone_name}</b>\nВыберите другую зону ожидания:",
+        f"🌍 Текущая зона: <b>{zone_name}</b>\nВыберите другую зону ожидания:",
         reply_markup=get_zone_keyboard(),
         parse_mode="HTML"
     )
@@ -1585,8 +1586,8 @@ def handle_zone_selection(call):
             if start_monitoring(chat_id, saved_interval, zone_key):
                 bot.send_message(
                     chat_id,
-                    f"🌍 <b>Зона изменена на: {zone_name}</b>\n"
-                    f"▶️ Мониторинг продолжается автоматически (каждые {saved_interval} мин).",
+                    f"🌍 Зона изменена на: <b>{zone_name}</b>\n"
+                    f"▶️ Мониторинг продолжается автоматически (каждые <b>{saved_interval} мин.</b>).",
                     reply_markup=get_main_keyboard(saved_alarm, chat_id),
                     parse_mode="HTML",
                 )
@@ -1594,7 +1595,7 @@ def handle_zone_selection(call):
         
         bot.send_message(
             chat_id,
-            f"🌍 <b>Зона изменена на: {zone_name}</b>\nЗапустите мониторинг кнопкой «🚀 Старт».",
+            f"🌍 Зона изменена на: <b>{zone_name}</b>\nЗапустите мониторинг кнопкой «🚀 Старт».",
             reply_markup=get_main_keyboard(saved_alarm, chat_id),
             parse_mode="HTML",
         )
@@ -1641,13 +1642,16 @@ def handle_admin_counts(call):
     if not by_id and not by_name:
         bot.send_message(chat_id, "❌ Сводка недоступна. Смотрите логи Render (строки [COUNTS]).")
         return
-    lines = ["📋 <b>Сводка по зонам (легковые / всего ТС):</b>"]
+    lines = ["📋 <b>Сводка по зонам</b>"]
     for key, z in ZONES.items():
         item = by_id.get(z["checkpoint_id"]) or by_name.get(z["name"].strip().lower())
         if item:
-            lines.append(f"• {z['name']}: <b>{item['car']}</b> / {item['all']} (приоритетов {item['priority']})")
+            lines.append(
+                f"• {z['name']} — легковых: <b>{item['car']}</b>, "
+                f"всего ТС: <b>{item['all']}</b>, приоритетов: <b>{item['priority']}</b>"
+            )
         else:
-            lines.append(f"• {z['name']}: нет в сводке")
+            lines.append(f"• {z['name']}: <b>нет в сводке</b>")
     bot.send_message(chat_id, "\n".join(lines), parse_mode="HTML")
 
 
@@ -1661,7 +1665,7 @@ def handle_admin_stopall(call):
     time.sleep(2)
     bot.send_message(
         chat_id,
-        f"🛑 <b>Остановлено мониторингов: {n}</b>\n"
+        f"🛑 Остановлено мониторингов: <b>{n}</b>\n"
         f"Активных потоков сейчас: <b>{live_threads_count()}</b>\n"
         f"Авто-возобновление отключено у всех.",
         parse_mode="HTML"
@@ -1724,8 +1728,8 @@ def handle_admin_backup(call):
                 chat_id,
                 db_file,
                 caption=f"📊 <b>Бэкап базы данных</b>\n\n"
-                        f"📅 Дата: {datetime.now().strftime('%d.%m.%Y %H:%M')}\n"
-                        f"💾 Файл: bot_users.db",
+                        f"📅 Дата: <b>{datetime.now().strftime('%d.%m.%Y %H:%M')}</b>\n"
+                        f"💾 Файл: <b>bot_users.db</b>",
                 parse_mode="HTML"
             )
         
@@ -1832,9 +1836,9 @@ def handle_chart_period(call):
     period_text = f"{hours} ч" if hours < 24 else f"{hours // 24} сут."
     caption = (
         f"📈 <b>Динамика очереди за {period_text}</b>\n"
-        f"Сверху: легковых в очереди (из сводки)\n"
-        f"Снизу: пропускная способность (маш/час)\n"
-        f"⏰ Время: минское (UTC+3)"
+        f"Сверху: <b>легковых в очереди</b> (из сводки)\n"
+        f"Снизу: <b>пропускная способность</b> (маш/час)\n"
+        f"⏰ Время: <b>минское (UTC+3)</b>"
     )
     try:
         bot.send_photo(chat_id, buf, caption=caption, parse_mode="HTML")
@@ -1859,7 +1863,7 @@ def handle_admin_pl(call):
     
     data = fetch_poland_waiting_times()
     if "error" in data:
-        bot.send_message(chat_id, f"❌ Не удалось получить данные Польши: {data['error']}")
+        bot.send_message(chat_id, f"❌ Не удалось получить данные Польши: <b>{html.escape(str(data['error']))}</b>", parse_mode="HTML")
         return
     
     date_text = format_pl_date(data.get("date", ""))
@@ -1868,18 +1872,18 @@ def handle_admin_pl(call):
     lines = []
     lines.append("🇵🇱 <b>Польша: время ожидания (выезд из РП)</b>")
     if date_text:
-        lines.append(f"📅 Данные на: {html.escape(date_text)}")
+        lines.append(f"📅 Данные на: <b>{html.escape(date_text)}</b>")
     if update_text:
-        lines.append(f"⏰ Обновлено: {html.escape(update_text)}")
+        lines.append(f"⏰ Обновлено: <b>{html.escape(update_text)}</b>")
     lines.append("")
     lines.append("🚗 <b>Легковые:</b>")
     for key in ["terespol", "bobrowniki", "kuznica"]:
         val = data["cars"].get(key, "")
         by = PL_TO_BY.get(key, "")
         if val:
-            lines.append(f"• {PL_NAMES_RU[key]} (→ {by}): <b>{val} ч</b>")
+            lines.append(f"• {PL_NAMES_RU[key]} (→ {by}): <b>{html.escape(str(val))} ч</b>")
         else:
-            lines.append(f"• {PL_NAMES_RU[key]} (→ {by}): нет данных")
+            lines.append(f"• {PL_NAMES_RU[key]} (→ {by}): <b>нет данных</b>")
     lines.append("")
     lines.append("💡 Данные обновляются 8 раз в сутки с сайта https://granica.gov.pl/")
     
@@ -1935,7 +1939,7 @@ def show_users_inline(message):
         
         text += f"• <b>{html.escape(name)}</b> ({uname})\n"
         text += f"  ID: <code>{user_chat_id}</code>\n"
-        text += f"  {status_icon} | {mon_icon} | {activity_status} | {message_count} сообщ.\n\n"
+        text += f"  {status_icon} | {mon_icon} | {activity_status} | <b>{message_count}</b> сообщ.\n\n"
         
         if user_chat_id != ADMIN_CHAT_ID:
             if is_blocked == 0:
@@ -1985,7 +1989,7 @@ def handle_avg_period(call):
         markup.add(telebot.types.InlineKeyboardButton("⬅️ Назад", callback_data="admin_back"))
         
         bot.edit_message_text(
-            f"✅ <b>Период усреднения изменён на {new_period} часов</b>",
+            f"✅ Период усреднения изменён на <b>{new_period} часов</b>",
             chat_id=chat_id,
             message_id=call.message.message_id,
             reply_markup=markup,
@@ -2067,8 +2071,9 @@ def set_preset_interval(call):
     zone_name = get_zone_name(zone_key)
     bot.send_message(
         chat_id,
-        f"✅ Запуск: каждые {interval} минут. Первый отчет отправляется...\n🌍 Зона: {zone_name}",
+        f"✅ Запуск: каждые <b>{interval} минут</b>. Первый отчет отправляется...\n🌍 Зона: <b>{zone_name}</b>",
         reply_markup=get_main_keyboard(alarm_on, chat_id),
+        parse_mode="HTML",
     )
 
 
@@ -2120,8 +2125,9 @@ def process_custom_step(message):
 
     bot.send_message(
         chat_id,
-        f"✅ Запуск: каждые {minutes} мин. Первый отчет отправляется...\n🌍 Зона: {zone_name}",
+        f"✅ Запуск: каждые <b>{minutes} мин.</b> Первый отчет отправляется...\n🌍 Зона: <b>{zone_name}</b>",
         reply_markup=get_main_keyboard(alarm_on, chat_id),
+        parse_mode="HTML",
     )
 
 
@@ -2136,7 +2142,7 @@ def stop_all_cmd(message):
     time.sleep(2)
     bot.reply_to(
         message,
-        f"🛑 <b>Остановлено мониторингов: {n}</b>\n"
+        f"🛑 Остановлено мониторингов: <b>{n}</b>\n"
         f"Активных потоков: <b>{live_threads_count()}</b>\n"
         f"Авто-возобновление отключено у всех.",
         parse_mode="HTML"
@@ -2278,10 +2284,10 @@ def handle_car_search(message):
         reg_num = found_car.get("regnum") or found_car.get("number") or found_car.get("nzp") or text
         status = get_status_text(found_car)
         response_text = (
-            f"🔍 <b>Результат поиска:</b> {html.escape(str(reg_num))}\n"
+            f"🔍 Результат поиска: <b>{html.escape(str(reg_num))}</b>\n"
             f"━━━━━━━━━━━━━━━\n"
-            f"🚗 <b>Позиция:</b> <b>{position}</b>-я\n"
-            f"📋 <b>Статус:</b> {html.escape(str(status))}\n"
+            f"🚗 Позиция: <b>{position}-я</b>\n"
+            f"📋 Статус: <b>{html.escape(str(status))}</b>\n"
             f"━━━━━━━━━━━━━━━"
         )
     else:
