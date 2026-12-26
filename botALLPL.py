@@ -69,25 +69,32 @@ except Exception as e:
     sys.stdout.flush()
     sys.exit(1)
 
+# Два варианта адреса: если основной молчит, пробуем www
+API_HOSTS = [
+    "https://belarusborder.by/info",
+    "https://www.belarusborder.by/info",
+]
+
+CONNECT_TIMEOUT = 8
+READ_TIMEOUT = 20
+HTTP_TRIES = 2
+
 # --- Зоны ожидания ---
 ZONES = {
     "brest": {
         "name": "Брест",
         "url": "https://mon.declarant.by/#/zone/brest-bts",
         "checkpoint_id": "a9173a85-3fc0-424c-84f0-defa632481e4",
-        "base_url": "https://belarusborder.by/info",
     },
     "berestovitsa": {
         "name": "Берестовица",
         "url": "https://mon.declarant.by/#/zone/berestovitsa",
         "checkpoint_id": "7e46a2d1-ab2f-11ec-bafb-ac1f6bf889c1",
-        "base_url": "https://belarusborder.by/info",
     },
     "bruzgi": {
         "name": "Брузги",
         "url": "https://mon.declarant.by/#/zone/bruzgi",
         "checkpoint_id": "3b797d4d-706a-440f-a1a4-826c191e1e36",
-        "base_url": "https://belarusborder.by/info",
     },
 }
 
@@ -249,7 +256,6 @@ def save_stats_to_db(zone_key: str, stats_hour: int, stats_day: int, total_cars:
 
 
 def get_last_stats_row(zone_key: str):
-    """Последняя сохранённая запись по зоне — для отчёта при сбое связи"""
     try:
         with db_lock:
             conn = sqlite3.connect("bot_users.db")
@@ -275,26 +281,6 @@ def get_last_stats_row(zone_key: str):
         sys.stdout.write(f"⚠️ Ошибка чтения последней записи: {e}\n")
         sys.stdout.flush()
         return None
-
-
-def get_last_known_queue(zone_key: str):
-    try:
-        with db_lock:
-            conn = sqlite3.connect("bot_users.db")
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT timestamp, total_cars FROM border_stats
-                WHERE zone_key = ? AND queue_ok = 1 AND total_cars > 0
-                ORDER BY timestamp DESC LIMIT 1
-            """, (zone_key,))
-            row = cursor.fetchone()
-            conn.close()
-        if row:
-            t = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S") + timedelta(hours=3)
-            return row[1], t.strftime("%d.%m.%Y %H:%M")
-        return None, None
-    except Exception:
-        return None, None
 
 
 def get_average_stats(zone_key: str, hours: int = 24):
@@ -489,7 +475,7 @@ def _safe_json(response):
 
 
 # ==========================================
-# СЕТЕВОЙ СЛОЙ (обычный браузерный GET, без самодельной подписи)
+# СЕТЕВОЙ СЛОЙ
 # ==========================================
 def get_plain_headers():
     return {
@@ -500,9 +486,8 @@ def get_plain_headers():
     }
 
 
-def _http_get_json(url, params, headers=None):
-    """Простой GET. Сначала requests, при неудаче — curl_cffi."""
-    headers = headers or get_plain_headers()
+def _get_once(url, params, headers):
+    """Одна попытка: requests, при неудаче curl_cffi."""
     try:
         s = requests.Session()
         s.trust_env = False
@@ -510,29 +495,51 @@ def _http_get_json(url, params, headers=None):
             url,
             params=params,
             headers=headers,
-            timeout=20,
+            timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
             proxies={"http": None, "https": None},
         )
         return resp, _safe_json(resp)
     except Exception as e:
-        sys.stdout.write(f"⚠️ [HTTP] requests не смог ({e}), пробую curl_cffi\n")
-        sys.stdout.flush()
         if CURL_CFFI_AVAILABLE:
-            resp = cffi_requests.get(
-                url,
-                params=params,
-                headers=headers,
-                timeout=20,
-                impersonate="chrome",
-            )
-            data = {}
-            if resp.content:
-                try:
-                    data = resp.json()
-                except Exception:
-                    data = {}
-            return resp, data
-        raise
+            try:
+                resp = cffi_requests.get(
+                    url,
+                    params=params,
+                    headers=headers,
+                    timeout=CONNECT_TIMEOUT + READ_TIMEOUT,
+                    impersonate="chrome",
+                )
+                data = {}
+                if resp.content:
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        data = {}
+                return resp, data
+            except Exception as e2:
+                raise e2
+        raise e
+
+
+def api_get(path, params):
+    """Пробует оба адреса и несколько попыток. Возврат (response, json) или исключение."""
+    headers = get_plain_headers()
+    last_err = None
+    for host in API_HOSTS:
+        url = f"{host}{path}"
+        for attempt in range(HTTP_TRIES):
+            try:
+                resp, data = _get_once(url, params, headers)
+                if data:
+                    return resp, data
+                last_err = f"пустой ответ (status {resp.status_code})"
+            except Exception as e:
+                last_err = str(e)
+            if attempt + 1 < HTTP_TRIES:
+                time.sleep(2)
+        sys.stdout.write(f"⚠️ [HTTP] {host}{path} не ответил: {last_err}\n")
+        sys.stdout.flush()
+    raise RuntimeError(f"все адреса недоступны: {last_err}")
 
 
 _notify_last = {}
@@ -554,26 +561,23 @@ def notify_admin(kind: str, text: str, cooldown_sec: int = 6 * 3600):
 
 
 # ==========================================
-# СВОДКА ПО ПУНКТАМ (страница #/zone)
+# СВОДКА ПО ПУНКТАМ
 # ==========================================
 _counts_cache = {"ts": 0.0, "by_id": {}, "by_name": {}}
 _counts_lock = threading.Lock()
 COUNTS_TTL = 60
+COUNTS_STALE_MAX = 1800
 
 
 def fetch_zone_counts(force: bool = False):
-    """Таблица 'Электронная очередь в зонах ожидания'.
-    countCar — легковые, countAll — 'Всего ТС в ЗО', countPriority — приоритеты."""
     with _counts_lock:
-        if not force and _counts_cache["by_id"] and time.time() - _counts_cache["ts"] < COUNTS_TTL:
-            return _counts_cache["by_id"], _counts_cache["by_name"]
+        fresh = _counts_cache["by_id"] and time.time() - _counts_cache["ts"] < COUNTS_TTL
+        if not force and fresh:
+            return _counts_cache["by_id"], _counts_cache["by_name"], False
 
     by_id, by_name = {}, {}
     try:
-        resp, data = _http_get_json(
-            "https://belarusborder.by/info/checkpoint",
-            {"token": FULL_TOKEN},
-        )
+        resp, data = api_get("/checkpoint", {"token": FULL_TOKEN})
 
         rows = []
         if isinstance(data, dict):
@@ -602,38 +606,48 @@ def fetch_zone_counts(force: bool = False):
             if name:
                 by_name[name.lower()] = item
 
-        if by_id or by_name:
+        if by_id:
             with _counts_lock:
                 _counts_cache["ts"] = time.time()
                 _counts_cache["by_id"] = by_id
                 _counts_cache["by_name"] = by_name
             sys.stdout.write(f"✅ [COUNTS] Сводка получена: {len(by_id)} пунктов\n")
             sys.stdout.flush()
-        else:
-            preview = (resp.text or "")[:300].replace("\n", " ")
-            sys.stdout.write(f"⚠️ [COUNTS] Сводка пустая: status={resp.status_code}, body={preview}\n")
-            sys.stdout.flush()
+            return by_id, by_name, False
     except Exception as e:
-        sys.stdout.write(f"⚠️ [COUNTS] Ошибка получения сводки: {e}\n")
+        sys.stdout.write(f"⚠️ [COUNTS] Сводка недоступна: {e}\n")
         sys.stdout.flush()
 
+    # Отдаём кэш, если он не слишком старый
     with _counts_lock:
-        if not by_id and _counts_cache["by_id"]:
-            return _counts_cache["by_id"], _counts_cache["by_name"]
-    return by_id, by_name
+        age = time.time() - _counts_cache["ts"]
+        if _counts_cache["by_id"] and age < COUNTS_STALE_MAX:
+            return _counts_cache["by_id"], _counts_cache["by_name"], True
+    return {}, {}, False
+
+
+def counts_cache_time():
+    with _counts_lock:
+        if not _counts_cache["ts"]:
+            return None
+        t = datetime.fromtimestamp(_counts_cache["ts"]) + timedelta(hours=3)
+        return t.strftime("%d.%m.%Y %H:%M")
 
 
 def fetch_data(zone_key: str = "brest"):
     try:
         zone = ZONES.get(zone_key, ZONES["brest"])
-        BASE = zone["base_url"]
         CHECKPOINT = zone["checkpoint_id"]
 
-        # 1) Статистика потока
+        # 1) Сводка — главный источник
+        by_id, by_name, counts_stale = fetch_zone_counts()
+        summary = by_id.get(CHECKPOINT) or by_name.get(zone["name"].strip().lower())
+
+        # 2) Статистика потока
         stats = {}
         try:
-            resp_stats, stats = _http_get_json(
-                f"{BASE}/monitoring/statistics",
+            resp_stats, stats = api_get(
+                "/monitoring/statistics",
                 {"token": QUERY_TOKEN, "checkpointId": CHECKPOINT},
             )
             if not isinstance(stats, dict):
@@ -644,22 +658,11 @@ def fetch_data(zone_key: str = "brest"):
         stats_hour = stats.get("carLastHour", 0) or 0
         stats_day = stats.get("carLastDay", 0) or 0
 
-        # 2) Сводка — основной источник количества
-        by_id, by_name = fetch_zone_counts()
-        summary = by_id.get(CHECKPOINT)
-        if summary is None:
-            summary = by_name.get(zone["name"].strip().lower())
-        if summary:
-            sys.stdout.write(
-                f"ℹ️ [COUNTS] {zone_key}: {summary['name']} — легковых {summary['car']}, всего {summary['all']}\n"
-            )
-            sys.stdout.flush()
-
-        # 3) Список машин (для фильтра и сирены)
+        # 3) Список машин
         cars = []
         try:
-            resp_queue, queue = _http_get_json(
-                f"{BASE}/monitoring-new",
+            resp_queue, queue = api_get(
+                "/monitoring-new",
                 {"token": QUERY_TOKEN, "checkpointId": CHECKPOINT},
             )
             if isinstance(queue, dict):
@@ -699,46 +702,34 @@ def fetch_data(zone_key: str = "brest"):
                 sys.stdout.flush()
                 sorted_cars = cars
 
-        # 4) Итоговое количество
-        if summary:
-            total = summary["car"]
-            count_source = "сводка"
-        elif list_available:
-            total = len(sorted_cars)
-            count_source = "список"
-        else:
-            return {"error": "нет данных о количестве машин"}
+        if summary is None and not list_available:
+            return {"error": "нет связи с сайтом"}
 
-        result = {
+        total = summary["car"] if summary else len(sorted_cars)
+
+        return {
             "total": total,
             "total_all": summary["all"] if summary else None,
             "priority": summary["priority"] if summary else None,
             "live": summary["live"] if summary else None,
-            "trucks": summary["truck"] if summary else None,
-            "buses": summary["bus"] if summary else None,
-            "count_source": count_source,
+            "count_source": "сводка" if summary else "список",
+            "counts_stale": counts_stale,
+            "counts_time": counts_cache_time() if counts_stale else None,
             "list_available": list_available,
             "stats_hour": stats_hour,
             "stats_day": stats_day,
+            "stats_ok": bool(stats),
             "reg_date": registration_date,
             "changed": changed_date,
             "wait": wait_minutes,
             "sorted_cars": sorted_cars,
             "stale": False,
         }
-
-        if not list_available:
-            last_total, last_time = get_last_known_queue(zone_key)
-            result["last_known_total"] = last_total
-            result["last_known_time"] = last_time
-
-        return result
     except Exception as e:
         return {"error": str(e)}
 
 
 def build_fallback_data(zone_key: str):
-    """Отчёт из последних сохранённых данных, когда сайт не ответил"""
     row = get_last_stats_row(zone_key)
     if not row:
         return None
@@ -778,7 +769,9 @@ def format_estimate_html(minutes):
     return f"<b>{html.escape(text)}</b>"
 
 
-def calculate_estimate(total: int, avg_hour: float, avg_day: float):
+def calculate_estimate(total, avg_hour: float, avg_day: float):
+    if total is None:
+        return None
     if total == 0:
         return 0
     if avg_hour > 0:
@@ -835,17 +828,16 @@ def build_report(d, zone_key: str = "brest", car_filter=None, interval: int = No
     else:
         interval_text = f" Периодом <b>{interval} мин.</b>" if interval else ""
 
-    # ---------- Сайт не ответил: показываем сохранённые данные ----------
     if d.get("stale"):
         lines = []
         lines.append(f"📊 <b>Мониторинг границы {zone_name}</b>")
         lines.append("━━━━━━━━━━━━━━━")
-        lines.append("⚠️ <i>Сайт не ответил. Показываю последние сохранённые данные.</i>")
+        lines.append("⚠️ <i>Нет связи с сайтом. Последние сохранённые данные:</i>")
         lines.append(f"🚗 Машин в очереди: <b>{d['total']}</b> (на <b>{html.escape(str(d.get('stale_time')))}</b>)")
         lines.append(f"📉 За час: <b>{d['stats_hour']} маш.</b>")
         lines.append(f"📅 За сутки: <b>{d['stats_day']} маш.</b>")
         lines.append("━━━━━━━━━━━━━━━")
-        lines.append("🔁 <i>Бот продолжает попытки каждую минуту — останавливать не нужно.</i>")
+        lines.append("🔁 <i>Бот продолжает попытки каждую минуту — запускать заново не нужно.</i>")
         lines.append(f"💡 <i>Мониторинг работает в фоновом режиме.{interval_text}</i>")
         return "\n".join(lines)
 
@@ -857,11 +849,20 @@ def build_report(d, zone_key: str = "brest", car_filter=None, interval: int = No
     else:
         avg_line = "📊 Расчёт: <b>по текущим данным</b>\n"
 
+    total_txt = str(d['total']) if d.get('total') is not None else "нет данных"
     extra = ""
     if d.get("total_all") is not None:
         extra += f"🚙 Всего ТС в ЗО: <b>{html.escape(str(d['total_all']))}</b>\n"
     if d.get("priority") is not None:
         extra += f"⭐ Приоритеты: <b>{html.escape(str(d['priority']))}</b>\n"
+
+    if d.get("stats_ok", True):
+        stats_block = (
+            f"📉 За час: <b>{html.escape(str(d['stats_hour']))} маш.</b>\n"
+            f"📅 За сутки: <b>{html.escape(str(d['stats_day']))} маш.</b>\n"
+        )
+    else:
+        stats_block = "📉 За час: <b>нет данных</b>\n📅 За сутки: <b>нет данных</b>\n"
 
     if list_ok:
         first_line = f"🕒 Первая стоит: <b>{html.escape(str(d['wait']))} мин.</b>\n"
@@ -875,19 +876,23 @@ def build_report(d, zone_key: str = "brest", car_filter=None, interval: int = No
         dates_block = ""
         warn = "⚠️ <i>Список машин недоступен — фильтр и сирена не работают.</i>\n"
 
+    stale_note = ""
+    if d.get("counts_stale"):
+        stale_note = f"🕰 <i>Сводка из кэша на {html.escape(str(d.get('counts_time')))}</i>\n"
+
     return (
         f"📊 <b>Мониторинг границы {zone_name}</b>\n"
         "━━━━━━━━━━━━━━━\n"
         f"{filter_block}"
-        f"🚗 Машин в очереди: <b>{html.escape(str(d['total']))}</b>\n"
+        f"🚗 Машин в очереди: <b>{html.escape(total_txt)}</b>\n"
         f"{extra}"
         f"{first_line}"
         f"⏳ Оценка для вас: {format_estimate_html(d['estimate'])}\n"
         f"{avg_line}"
-        f"📉 За час: <b>{html.escape(str(d['stats_hour']))} маш.</b>\n"
-        f"📅 За сутки: <b>{html.escape(str(d['stats_day']))} маш.</b>\n"
+        f"{stats_block}"
         f"{dates_block}"
         "━━━━━━━━━━━━━━━\n"
+        f"{stale_note}"
         f"{warn}"
         f"💡 <i>Мониторинг работает в фоновом режиме.{interval_text}</i>"
     )
@@ -1013,7 +1018,7 @@ def fetch_poland_waiting_times():
         target_table = None
         for url in urls:
             try:
-                resp = session_req.get(url, timeout=20, proxies=no_proxy, headers=headers)
+                resp = session_req.get(url, timeout=(8, 20), proxies=no_proxy, headers=headers)
                 if resp.status_code != 200:
                     continue
                 soup = BeautifulSoup(resp.text, "html.parser")
@@ -1092,18 +1097,18 @@ def stats_collector_loop():
             for zone_key in ZONES.keys():
                 try:
                     data = fetch_data(zone_key)
-                    if "error" not in data:
+                    if "error" not in data and not data.get("counts_stale"):
                         save_stats_to_db(
                             zone_key,
                             data.get("stats_hour", 0),
                             data.get("stats_day", 0),
-                            data.get("total", 0),
+                            data.get("total", 0) or 0,
                             1
                         )
-                        sys.stdout.write(f"✅ [STATS] {zone_key}: {data.get('total', 0)} машин ({data.get('count_source')})\n")
+                        sys.stdout.write(f"✅ [STATS] {zone_key}: {data.get('total')} машин\n")
                         sys.stdout.flush()
                     else:
-                        sys.stdout.write(f"⚠️ [STATS] Ошибка данных для {zone_key}: {data['error']}\n")
+                        sys.stdout.write(f"⚠️ [STATS] {zone_key}: свежие данные недоступны, в базу не пишу\n")
                         sys.stdout.flush()
                 except Exception as e:
                     sys.stdout.write(f"❌ [STATS] Ошибка сбора для {zone_key}: {e}\n")
@@ -1115,13 +1120,12 @@ def stats_collector_loop():
                 
         except Exception as e:
             sys.stdout.write(f"❌ [STATS] КРИТИЧЕСКАЯ ОШИБКА в сборщике: {e}\n")
-            sys.stdout.write("🔄 [STATS] Перезапуск через 60 секунд...\n")
             sys.stdout.flush()
             time.sleep(60)
 
 
 # ==========================================
-# ЦИКЛ МОНИТОРИНГА (никогда не останавливается сам)
+# ЦИКЛ МОНИТОРИНГА
 # ==========================================
 def monitoring_loop(chat_id: int, stop_event: threading.Event, interval: int, zone_key: str = "brest", start_time: str = None, generation: int = 0):
     sys.stdout.write(f"✅ [BOT] Поток мониторинга {chat_id} запущен (поколение {generation}, интервал {interval} мин)\n")
@@ -1141,11 +1145,6 @@ def monitoring_loop(chat_id: int, stop_event: threading.Event, interval: int, zo
     while not should_stop():
         try:
             iteration += 1
-            
-            if iteration % 10 == 0:
-                mode_text = "🚨 30 сек" if urgent_mode else f"обычный ({interval} мин)"
-                sys.stdout.write(f"💓 [BOT] Поток {chat_id} жив (итерация {iteration}, {mode_text})\n")
-                sys.stdout.flush()
 
             if is_user_blocked(chat_id):
                 sys.stdout.write(f"⚠️ [BOT] Пользователь {chat_id} заблокирован\n")
@@ -1161,14 +1160,11 @@ def monitoring_loop(chat_id: int, stop_event: threading.Event, interval: int, zo
             data = fetch_data(zone_key)
 
             if should_stop():
-                sys.stdout.write(f"🛑 [BOT] Стоп во время запроса — поток {chat_id} выходит\n")
-                sys.stdout.flush()
                 break
 
-            # ---------- СБОЙ СВЯЗИ: не останавливаемся ----------
             if "error" in data:
                 consecutive_errors += 1
-                sys.stdout.write(f"⚠️ [BOT] Сбой данных ({consecutive_errors}): {data['error']} — продолжаю попытки\n")
+                sys.stdout.write(f"⚠️ [BOT] Сбой данных ({consecutive_errors}): {data['error']} — продолжаю\n")
                 sys.stdout.flush()
 
                 now_ts = time.time()
@@ -1191,10 +1187,10 @@ def monitoring_loop(chat_id: int, stop_event: threading.Event, interval: int, zo
                 if consecutive_errors == 5:
                     notify_admin(
                         "api_errors",
-                        f"⚠️ <b>Сайт не отдаёт данные по зоне {get_zone_name(zone_key)}</b>\n"
-                        "Мониторинг <b>не остановлен</b>, попытки идут каждую минуту.\n"
-                        "В отчётах показываются последние сохранённые значения.\n"
-                        "Сообщение — не чаще раза в 6 часов.",
+                        f"⚠️ <b>Нет связи с сайтом по зоне {get_zone_name(zone_key)}</b>\n"
+                        "Похоже, сервер не принимает соединения с адреса Render (connect timeout).\n"
+                        "Мониторинг <b>не остановлен</b>, попытки каждую минуту.\n"
+                        "В отчётах — последние сохранённые значения.",
                         cooldown_sec=6 * 3600,
                     )
 
@@ -1242,7 +1238,7 @@ def monitoring_loop(chat_id: int, stop_event: threading.Event, interval: int, zo
                     bot.send_message(
                         chat_id,
                         f"🚨 <b>ВНИМАНИЕ! Машина {html.escape(current_filter)} вызвана в ПП!</b>\n"
-                        f"⚡ <b>Опрос ускорен до 30 секунд, пока машина в ПП!</b>",
+                        f"⚡ <b>Опрос ускорен до 30 секунд!</b>",
                         parse_mode="HTML"
                     )
                 except Exception as e:
@@ -1286,14 +1282,14 @@ def monitoring_loop(chat_id: int, stop_event: threading.Event, interval: int, zo
                 
         except Exception as e:
             consecutive_errors += 1
-            sys.stdout.write(f"❌ [BOT] Ошибка в потоке {chat_id} ({consecutive_errors}): {e} — продолжаю\n")
+            sys.stdout.write(f"❌ [BOT] Ошибка в потоке {chat_id}: {e} — продолжаю\n")
             sys.stdout.flush()
             for _ in range(60):
                 if should_stop():
                     break
                 time.sleep(1)
     
-    sys.stdout.write(f"🛑 [BOT] Поток мониторинга {chat_id} (поколение {generation}) завершён, итераций: {iteration}\n")
+    sys.stdout.write(f"🛑 [BOT] Поток мониторинга {chat_id} завершён, итераций: {iteration}\n")
     sys.stdout.flush()
 
 
@@ -1494,11 +1490,6 @@ def handle_zone_selection(call):
             return
         
         was_running = is_monitoring(chat_id)
-        saved_interval = None
-        saved_filter = None
-        saved_alarm = False
-        saved_avg_period = None
-
         with sessions_lock:
             old = sessions.get(chat_id, {})
             saved_interval = old.get("interval")
@@ -1570,6 +1561,7 @@ def admin_panel(message):
     markup.add(telebot.types.InlineKeyboardButton("📈 График очереди", callback_data="admin_chart"))
     markup.add(telebot.types.InlineKeyboardButton("🇵🇱 Время ожидания (Польша)", callback_data="admin_pl"))
     markup.add(telebot.types.InlineKeyboardButton("🔄 Обновить сводку сейчас", callback_data="admin_counts"))
+    markup.add(telebot.types.InlineKeyboardButton("🩺 Проверить связь с сайтом", callback_data="admin_ping"))
     markup.add(telebot.types.InlineKeyboardButton("🛑 Остановить ВСЕ мониторинги", callback_data="admin_stopall"))
     
     bot.send_message(
@@ -1582,17 +1574,41 @@ def admin_panel(message):
     )
 
 
+@bot.callback_query_handler(func=lambda call: call.data == "admin_ping")
+def handle_admin_ping(call):
+    chat_id = call.message.chat.id
+    if chat_id != ADMIN_CHAT_ID:
+        return
+    bot.answer_callback_query(call.id, "🩺 Проверяю связь...")
+    lines = ["🩺 <b>Проверка связи с сайтом</b>"]
+    for host in API_HOSTS:
+        url = f"{host}/checkpoint"
+        t0 = time.time()
+        try:
+            resp, data = _get_once(url, {"token": FULL_TOKEN}, get_plain_headers())
+            ms = int((time.time() - t0) * 1000)
+            rows = data.get("result") if isinstance(data, dict) else None
+            n = len(rows) if isinstance(rows, list) else 0
+            lines.append(f"• {host}: <b>status {resp.status_code}</b>, пунктов: <b>{n}</b>, <b>{ms} мс</b>")
+        except Exception as e:
+            ms = int((time.time() - t0) * 1000)
+            lines.append(f"• {host}: <b>ошибка</b> за {ms} мс — <code>{html.escape(str(e)[:120])}</code>")
+    bot.send_message(chat_id, "\n".join(lines), parse_mode="HTML")
+
+
 @bot.callback_query_handler(func=lambda call: call.data == "admin_counts")
 def handle_admin_counts(call):
     chat_id = call.message.chat.id
     if chat_id != ADMIN_CHAT_ID:
         return
     bot.answer_callback_query(call.id, "🔄 Запрашиваю сводку...")
-    by_id, by_name = fetch_zone_counts(force=True)
+    by_id, by_name, stale = fetch_zone_counts(force=True)
     if not by_id and not by_name:
-        bot.send_message(chat_id, "❌ Сводка недоступна. Смотрите логи Render (строки [COUNTS]).")
+        bot.send_message(chat_id, "❌ Сводка недоступна — нет связи с сайтом. Нажмите «🩺 Проверить связь с сайтом».")
         return
     lines = ["📋 <b>Сводка по зонам</b>"]
+    if stale:
+        lines.append(f"🕰 <i>Из кэша на {html.escape(str(counts_cache_time()))}</i>")
     for key, z in ZONES.items():
         item = by_id.get(z["checkpoint_id"]) or by_name.get(z["name"].strip().lower())
         if item:
@@ -1616,8 +1632,7 @@ def handle_admin_stopall(call):
     bot.send_message(
         chat_id,
         f"🛑 Остановлено мониторингов: <b>{n}</b>\n"
-        f"Активных потоков сейчас: <b>{live_threads_count()}</b>\n"
-        f"Авто-возобновление отключено у всех.",
+        f"Активных потоков сейчас: <b>{live_threads_count()}</b>",
         parse_mode="HTML"
     )
 
@@ -1644,11 +1659,7 @@ def handle_admin_avg(call):
     markup.add(telebot.types.InlineKeyboardButton("⬅️ Назад", callback_data="admin_back"))
     
     bot.edit_message_text(
-        f"📊 <b>Период усреднения для расчёта оценки</b>\n\n"
-        f"Текущий период: <b>{current_avg} часов</b>\n\n"
-        f"Чем больше период — тем стабильнее оценка.\n"
-        f"Чем меньше период — тем точнее отражает текущую ситуацию.\n\n"
-        f"Выберите новый период:",
+        f"📊 <b>Период усреднения</b>\n\nТекущий период: <b>{current_avg} часов</b>\n\nВыберите новый период:",
         chat_id=chat_id,
         message_id=call.message.message_id,
         reply_markup=markup,
@@ -1678,8 +1689,7 @@ def handle_admin_backup(call):
                 chat_id,
                 db_file,
                 caption=f"📊 <b>Бэкап базы данных</b>\n\n"
-                        f"📅 Дата: <b>{datetime.now().strftime('%d.%m.%Y %H:%M')}</b>\n"
-                        f"💾 Файл: <b>bot_users.db</b>",
+                        f"📅 Дата: <b>{datetime.now().strftime('%d.%m.%Y %H:%M')}</b>",
                 parse_mode="HTML"
             )
         
@@ -1689,17 +1699,9 @@ def handle_admin_backup(call):
             message_id=call.message.message_id,
             parse_mode="HTML"
         )
-        
-    except FileNotFoundError:
-        bot.edit_message_text(
-            "❌ <b>Ошибка:</b> Файл базы данных не найден!",
-            chat_id=chat_id,
-            message_id=call.message.message_id,
-            parse_mode="HTML"
-        )
     except Exception as e:
         bot.edit_message_text(
-            f"❌ <b>Ошибка при создании бэкапа:</b> {e}",
+            f"❌ <b>Ошибка:</b> {e}",
             chat_id=chat_id,
             message_id=call.message.message_id,
             parse_mode="HTML"
@@ -1719,6 +1721,7 @@ def handle_admin_back(call):
     markup.add(telebot.types.InlineKeyboardButton("📈 График очереди", callback_data="admin_chart"))
     markup.add(telebot.types.InlineKeyboardButton("🇵🇱 Время ожидания (Польша)", callback_data="admin_pl"))
     markup.add(telebot.types.InlineKeyboardButton("🔄 Обновить сводку сейчас", callback_data="admin_counts"))
+    markup.add(telebot.types.InlineKeyboardButton("🩺 Проверить связь с сайтом", callback_data="admin_ping"))
     markup.add(telebot.types.InlineKeyboardButton("🛑 Остановить ВСЕ мониторинги", callback_data="admin_stopall"))
     
     bot.edit_message_text(
@@ -1750,7 +1753,7 @@ def handle_admin_chart(call):
     markup.add(telebot.types.InlineKeyboardButton("⬅️ Назад", callback_data="admin_back"))
     
     bot.edit_message_text(
-        "📈 <b>График очереди</b>\n\nВыберите период для построения графика:",
+        "📈 <b>График очереди</b>\n\nВыберите период:",
         chat_id=chat_id,
         message_id=call.message.message_id,
         reply_markup=markup,
@@ -1766,7 +1769,6 @@ def handle_chart_period(call):
     
     if not CHARTS_AVAILABLE:
         bot.answer_callback_query(call.id, "❌ Графики недоступны")
-        bot.send_message(chat_id, "❌ Для графиков добавьте matplotlib в requirements.txt и задеплойте.")
         return
     
     hours = int(call.data.replace("chart_", ""))
@@ -1786,8 +1788,8 @@ def handle_chart_period(call):
     period_text = f"{hours} ч" if hours < 24 else f"{hours // 24} сут."
     caption = (
         f"📈 <b>Динамика очереди за {period_text}</b>\n"
-        f"Сверху: <b>легковых в очереди</b> (из сводки)\n"
-        f"Снизу: <b>пропускная способность</b> (маш/час)\n"
+        f"Сверху: <b>легковых в очереди</b>\n"
+        f"Снизу: <b>пропускная способность</b>\n"
         f"⏰ Время: <b>минское (UTC+3)</b>"
     )
     try:
@@ -1809,7 +1811,7 @@ def handle_admin_pl(call):
     if chat_id != ADMIN_CHAT_ID:
         return
     
-    bot.answer_callback_query(call.id, "🇵🇱 Запрашиваю данные с granica.gov.pl...")
+    bot.answer_callback_query(call.id, "🇵🇱 Запрашиваю данные...")
     
     data = fetch_poland_waiting_times()
     if "error" in data:
@@ -1819,8 +1821,7 @@ def handle_admin_pl(call):
     date_text = format_pl_date(data.get("date", ""))
     update_text = latest_update_time(data.get("updated", {}))
     
-    lines = []
-    lines.append("🇵🇱 <b>Польша: время ожидания (выезд из РП)</b>")
+    lines = ["🇵🇱 <b>Польша: время ожидания (выезд из РП)</b>"]
     if date_text:
         lines.append(f"📅 Данные на: <b>{html.escape(date_text)}</b>")
     if update_text:
@@ -1871,14 +1872,11 @@ def show_users_inline(message):
                 if diff.total_seconds() < 60:
                     activity_status = "🟢 Только что"
                 elif diff.total_seconds() < 3600:
-                    mins = int(diff.total_seconds() / 60)
-                    activity_status = f"🟢 {mins} мин назад"
+                    activity_status = f"🟢 {int(diff.total_seconds() / 60)} мин назад"
                 elif diff.total_seconds() < 86400:
-                    hours = int(diff.total_seconds() / 3600)
-                    activity_status = f"🟡 {hours} ч назад"
+                    activity_status = f"🟡 {int(diff.total_seconds() / 3600)} ч назад"
                 else:
-                    days = int(diff.total_seconds() / 86400)
-                    activity_status = f"🔴 {days} дн назад"
+                    activity_status = f"🔴 {int(diff.total_seconds() / 86400)} дн назад"
             except:
                 activity_status = "⚪ Неизвестно"
         else:
@@ -1900,7 +1898,6 @@ def show_users_inline(message):
                 markup.add(telebot.types.InlineKeyboardButton(
                     f"✅ Разблокировать {first_name}", callback_data=f"unblock_{user_chat_id}"
                 ))
-            
             markup.add(telebot.types.InlineKeyboardButton(
                 f"🗑️ Удалить {first_name}", callback_data=f"delete_{user_chat_id}"
             ))
@@ -1965,13 +1962,11 @@ def handle_user_action(call):
                 cursor.execute("DELETE FROM users WHERE chat_id = ?", (target_chat_id,))
                 conn.commit()
                 conn.close()
-            
             stop_monitoring(target_chat_id)
             save_monitor_prefs(target_chat_id, auto_continue=0)
             bot.answer_callback_query(call.id, "✅ Пользователь удалён!")
         else:
             new_status = 1 if action == "block" else 0
-
             with db_lock:
                 conn = sqlite3.connect("bot_users.db")
                 cursor = conn.cursor()
@@ -2018,10 +2013,9 @@ def set_preset_interval(call):
     with sessions_lock:
         alarm_on = sessions.get(chat_id, {}).get("alarm_enabled", False)
 
-    zone_name = get_zone_name(zone_key)
     bot.send_message(
         chat_id,
-        f"✅ Запуск: каждые <b>{interval} минут</b>. Первый отчет отправляется...\n🌍 Зона: <b>{zone_name}</b>",
+        f"✅ Запуск: каждые <b>{interval} минут</b>\n🌍 Зона: <b>{get_zone_name(zone_key)}</b>",
         reply_markup=get_main_keyboard(alarm_on, chat_id),
         parse_mode="HTML",
     )
@@ -2043,7 +2037,7 @@ def set_custom(call):
     if is_monitoring(chat_id):
         bot.send_message(chat_id, "⚠️ Мониторинг уже запущен!", reply_markup=get_main_keyboard(alarm_on, chat_id))
         return
-    msg = bot.send_message(chat_id, "✍️ Введите количество <b>минут</b> для интервала (число):", parse_mode="HTML")
+    msg = bot.send_message(chat_id, "✍️ Введите количество <b>минут</b> для интервала:", parse_mode="HTML")
     bot.register_next_step_handler(msg, process_custom_step)
 
 
@@ -2069,19 +2063,17 @@ def process_custom_step(message):
         bot.send_message(chat_id, "⚠️ Не удалось запустить мониторинг.", reply_markup=get_main_keyboard(alarm_on, chat_id))
         return
     
-    zone_name = get_zone_name(zone_key)
     with sessions_lock:
         alarm_on = sessions.get(chat_id, {}).get("alarm_enabled", False)
 
     bot.send_message(
         chat_id,
-        f"✅ Запуск: каждые <b>{minutes} мин.</b> Первый отчет отправляется...\n🌍 Зона: <b>{zone_name}</b>",
+        f"✅ Запуск: каждые <b>{minutes} мин.</b>\n🌍 Зона: <b>{get_zone_name(zone_key)}</b>",
         reply_markup=get_main_keyboard(alarm_on, chat_id),
         parse_mode="HTML",
     )
 
 
-# --- СТОП ВСЕ (регистрируется раньше обычного Стоп) ---
 @bot.message_handler(commands=["stopall"])
 @bot.message_handler(func=lambda message: message.text and message.text.strip().lower() in ["стоп все", "стоп всё", "остановить все", "остановить всё"])
 def stop_all_cmd(message):
@@ -2092,9 +2084,7 @@ def stop_all_cmd(message):
     time.sleep(2)
     bot.reply_to(
         message,
-        f"🛑 Остановлено мониторингов: <b>{n}</b>\n"
-        f"Активных потоков: <b>{live_threads_count()}</b>\n"
-        f"Авто-возобновление отключено у всех.",
+        f"🛑 Остановлено мониторингов: <b>{n}</b>\nАктивных потоков: <b>{live_threads_count()}</b>",
         parse_mode="HTML"
     )
 
@@ -2113,16 +2103,12 @@ def stop(message):
     if was:
         bot.reply_to(
             message,
-            "🛑 <b>Мониторинг остановлен.</b>\nВсе фоновые потоки погашены, авто-возобновление отключено.",
+            "🛑 <b>Мониторинг остановлен.</b>\nВсе фоновые потоки погашены.",
             reply_markup=get_main_keyboard(alarm_on, chat_id),
             parse_mode="HTML"
         )
     else:
-        bot.reply_to(
-            message,
-            "⚠️ Мониторинг не активен.",
-            reply_markup=get_main_keyboard(alarm_on, chat_id)
-        )
+        bot.reply_to(message, "⚠️ Мониторинг не активен.", reply_markup=get_main_keyboard(alarm_on, chat_id))
 
 
 @bot.message_handler(commands=["alarm_on"])
@@ -2134,8 +2120,6 @@ def enable_alarm(message):
         if chat_id not in sessions:
             sessions[chat_id] = {"car_filter": None, "last_cars": [], "alarm_enabled": False, "zone_key": "brest", "avg_period": 24}
         sessions[chat_id]["alarm_enabled"] = True
-        sessions[chat_id]["last_called_state"] = False
-
     bot.reply_to(message, "🔔 <b>Громкая сирена включена!</b>", reply_markup=get_main_keyboard(True, chat_id), parse_mode="HTML")
 
 
@@ -2148,7 +2132,6 @@ def disable_alarm(message):
         if chat_id not in sessions:
             sessions[chat_id] = {"car_filter": None, "last_cars": [], "alarm_enabled": False, "zone_key": "brest", "avg_period": 24}
         sessions[chat_id]["alarm_enabled"] = False
-
     bot.reply_to(message, "🔕 <b>Громкая сирена выключена.</b>", reply_markup=get_main_keyboard(False, chat_id), parse_mode="HTML")
 
 
@@ -2159,7 +2142,6 @@ def ask_car_filter(message):
     update_user_activity(chat_id)
     with sessions_lock:
         alarm_on = sessions.get(chat_id, {}).get("alarm_enabled", False)
-
     msg = bot.send_message(chat_id, "✍️ Введите гос.номер машины:", reply_markup=get_main_keyboard(alarm_on, chat_id))
     bot.register_next_step_handler(msg, save_car_filter_step)
 
@@ -2168,17 +2150,14 @@ def save_car_filter_step(message):
     chat_id = message.chat.id
     update_user_activity(chat_id)
     text = message.text.strip()
-    
     if text.startswith("/"):
         return
-
     with sessions_lock:
         if chat_id not in sessions:
             sessions[chat_id] = {"car_filter": None, "last_cars": [], "alarm_enabled": False, "zone_key": "brest", "avg_period": 24}
         sessions[chat_id]["car_filter"] = text
         alarm_on = sessions[chat_id]["alarm_enabled"]
-
-    bot.reply_to(message, f"✅ Фильтр по машине <b>{html.escape(text)}</b> установлен! Включите сирену.", reply_markup=get_main_keyboard(alarm_on, chat_id), parse_mode="HTML")
+    bot.reply_to(message, f"✅ Фильтр по машине <b>{html.escape(text)}</b> установлен!", reply_markup=get_main_keyboard(alarm_on, chat_id), parse_mode="HTML")
 
 
 @bot.message_handler(commands=["clear"])
@@ -2186,15 +2165,13 @@ def save_car_filter_step(message):
 def remove_car_filter(message):
     chat_id = message.chat.id
     update_user_activity(chat_id)
-    
     with sessions_lock:
         if chat_id in sessions:
             sessions[chat_id]["car_filter"] = None
             alarm_on = sessions[chat_id].get("alarm_enabled", False)
         else:
             alarm_on = False
-
-    bot.reply_to(message, "❌ Фильтр по машине отключен. Мониторинг продолжает работать.", reply_markup=get_main_keyboard(alarm_on, chat_id), parse_mode="HTML")
+    bot.reply_to(message, "❌ Фильтр отключен. Мониторинг продолжает работать.", reply_markup=get_main_keyboard(alarm_on, chat_id), parse_mode="HTML")
 
 
 @bot.message_handler(content_types=['text'])
@@ -2215,7 +2192,7 @@ def handle_car_search(message):
         session = sessions.get(chat_id)
         if not session or not session.get("last_cars"):
             alarm_on = session.get("alarm_enabled", False) if session else False
-            bot.reply_to(message, "⚠️ Список машин сейчас недоступен. Запустите мониторинг кнопкой «🚀 Старт».", reply_markup=get_main_keyboard(alarm_on, chat_id))
+            bot.reply_to(message, "⚠️ Список машин сейчас недоступен.", reply_markup=get_main_keyboard(alarm_on, chat_id))
             return
         cars = session["last_cars"]
 
@@ -2255,8 +2232,6 @@ def run_telegram_bot():
     time.sleep(3)
     
     try:
-        sys.stdout.write("🤖 [BOT] Очистка вебхуков...\n")
-        sys.stdout.flush()
         response = requests.get(
             f"https://api.telegram.org/bot{API_TOKEN}/deleteWebhook?drop_pending_updates=true",
             timeout=10,
@@ -2269,13 +2244,11 @@ def run_telegram_bot():
 
     while True:
         try:
-            sys.stdout.write("🔄 [BOT] Попытка подключения к Telegram API (polling)...\n")
+            sys.stdout.write("🔄 [BOT] Подключение к Telegram API (polling)...\n")
             sys.stdout.flush()
             bot.infinity_polling(timeout=30, long_polling_timeout=30)
         except Exception as e:
             sys.stdout.write(f"❌ [BOT] Ошибка polling: {e}\n")
-            sys.stdout.flush()
-            sys.stdout.write("🔄 [BOT] Перезапуск через 5 сек...\n")
             sys.stdout.flush()
             time.sleep(5)
 
@@ -2286,7 +2259,7 @@ def polling_watchdog():
         time.sleep(30)
         try:
             if not bot_thread.is_alive():
-                sys.stdout.write("🚨 [WATCHDOG] Поток polling не отвечает — перезапускаю...\n")
+                sys.stdout.write("🚨 [WATCHDOG] Перезапускаю polling...\n")
                 sys.stdout.flush()
                 bot_thread = threading.Thread(target=run_telegram_bot, daemon=False)
                 bot_thread.start()
@@ -2305,12 +2278,12 @@ sys.stdout.flush()
 watchdog_thread = threading.Thread(target=polling_watchdog, daemon=True)
 watchdog_thread.start()
 
-sys.stdout.write("📊 [STATS] Создание потока для сборщика статистики...\n")
+sys.stdout.write("📊 [STATS] Создание потока сборщика статистики...\n")
 sys.stdout.flush()
 stats_thread = threading.Thread(target=stats_collector_loop, daemon=True)
 stats_thread.start()
 
-sys.stdout.write("⏰ [RESUME] Создание потока возобновления мониторинга...\n")
+sys.stdout.write("⏰ [RESUME] Создание потока возобновления...\n")
 sys.stdout.flush()
 resume_thread = threading.Thread(target=delayed_resume, daemon=True)
 resume_thread.start()
